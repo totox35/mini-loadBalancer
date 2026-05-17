@@ -1,7 +1,7 @@
-use std::net::{TcpListener, TcpStream, SocketAddr};
+use std::net::{IpAddr, SocketAddr, TcpListener, TcpStream};
 use std::sync::{Arc, Mutex};
 use std::thread;
-use std::time::Duration;
+use std::time::{Duration, SystemTime, UNIX_EPOCH};
 use std::fs;
 use serde::Deserialize;
 
@@ -9,6 +9,7 @@ use serde::Deserialize;
 struct Config {
     bind_address: String,
     backends: Vec<u16>,
+    strategy: String
 }
 
 fn handle_client(client_stream: TcpStream, target_port: u16){
@@ -58,6 +59,25 @@ fn start_health_check(all_backend: Vec<u16>, active_backends: Arc<Mutex<Vec<u16>
     });
 }
 
+fn get_backend_index(strategy: &str, client_ip: IpAddr, list_len: usize, rr_counter: &Mutex<usize>) -> usize {
+    match strategy {
+        "round_robin" => {
+            let mut counter = rr_counter.lock().unwrap();
+            let idx = *counter % list_len;
+            *counter = (*counter + 1) % 1000000;
+            idx
+        }
+        "random" => {
+            let nanos = SystemTime::now().duration_since(UNIX_EPOCH).unwrap().as_nanos();
+            (nanos as usize) % list_len
+        }
+        _ => {
+            let ip_sum: usize = client_ip.to_string().chars().map(|c| c as usize).sum();
+            ip_sum % list_len
+        }
+    }
+}
+
 fn run_load_balancer(){
     let config_data = fs::read_to_string("config.json").expect("Impossible de lire la configuration");
     let config: Config = serde_json::from_str(&config_data).expect("Erreur de format de configuration");
@@ -66,6 +86,7 @@ fn run_load_balancer(){
     println!("Load Balancer écoute sur {}...", config.bind_address);
 
     let active_backends = Arc::new(Mutex::new(config.backends.clone()));
+    let rr_counter = Arc::new(Mutex::new(0));
 
     start_health_check(config.backends.clone(), Arc::clone(&active_backends));
 
@@ -83,7 +104,7 @@ fn run_load_balancer(){
                 let client_ip = client_stream.peer_addr().unwrap().ip();
                 let ip_sum: usize = client_ip.to_string().chars().map(|c| c as usize).sum();
                 
-                let index: usize = ip_sum % en_vie.len();
+                let index: usize = get_backend_index(&config.strategy, client_ip, en_vie.len(), &rr_counter);
                 let target_port = en_vie[index];
 
                 println!("Client IP: {} -> Redirection fixe vers {}", client_ip, target_port);
